@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Trendyol AI Shopping Assistant",
+  "version": "2.0",
+  "description": "AI-powered shopping assistant for Trendyol product pages. Analyzes reviews, recommends sizes, detects fake reviews, and compares sellers.",
+  "host_permissions": [
+    "*://*.trendyol.com/*",
+    "http://localhost:8000/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://*.trendyol.com/*"],
+      "css": ["styles.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}
