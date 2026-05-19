@@ -1,10 +1,13 @@
 console.log("Trendyol AI Shopping Assistant v2 loaded.");
 
-const API_BASE_URL = "http://localhost:8000";
-const API_TIMEOUT_MS = 120000;
+const AI_TIMEOUT_MS = 120000;
+const VISION_MAX_USER_IMAGES = 3;
+const FRAUD_SCORE_THRESHOLD = 80;
 
 let globalProductData = null;
 let chatHistory = [];
+let speechState = { isSpeaking: false, lastText: "" };
+let fraudShieldState = { checked: false, inFlight: false, attempts: 0 };
 
 // ---- Helper: safe query selector ----
 const safeQuery = (selector, el = document) => {
@@ -21,35 +24,471 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-async function fetchJson(path, options = {}) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+function sendMessageToBackground(message, timeoutMs = AI_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => {
+      const error = new Error("Timeout");
+      error.code = "TIMEOUT";
+      reject(error);
+    }, timeoutMs);
+
+    chrome.runtime.sendMessage(message, (response) => {
+      clearTimeout(timeoutId);
+
+      if (chrome.runtime.lastError) {
+        const error = new Error(chrome.runtime.lastError.message || "Extension error");
+        error.code = "EXTENSION";
+        reject(error);
+        return;
+      }
+
+      if (!response) {
+        const error = new Error("No response from background");
+        error.code = "NO_RESPONSE";
+        reject(error);
+        return;
+      }
+
+      if (!response.ok) {
+        const error = new Error(response.error || "AI request failed");
+        error.code = response.code || "UNKNOWN";
+        reject(error);
+        return;
+      }
+
+      resolve(response.data);
+    });
+  });
+}
+
+function sendAiRequest(task, payload) {
+  return sendMessageToBackground({
+    type: "AI_REQUEST",
+    task,
+    payload
+  });
+}
+
+function formatAiError(error, fallbackMessage) {
+  switch (error?.code) {
+    case "MISSING_API_KEY":
+      return "OpenAI API anahtari ayarlanmamis. Ayarlar sayfasindan anahtari ekleyin.";
+    case "UNAUTHORIZED":
+      return "OpenAI API anahtari gecersiz veya yetkisiz.";
+    case "RATE_LIMIT":
+      return "Cok fazla istek gonderildi. Biraz bekleyip tekrar deneyin.";
+    case "TIMEOUT":
+      return "Istek zaman asimina ugradi. Lutfen tekrar deneyin.";
+    case "NETWORK":
+      return "Ag hatasi. Internet baglantisini kontrol edin.";
+    case "MODEL_NOT_FOUND":
+      return "OpenAI modeli bulunamadi. Model adini kontrol edin.";
+    case "BLOCKED":
+      return "Guvenlik filtreleri nedeniyle yanit uretilemedi.";
+    case "NO_IMAGES":
+      return "Gorseller bulunamadi. Urun ve yorum gorsellerinin yuklendiginden emin olun.";
+    case "IMAGE_LOAD_FAILED":
+      return "Gorseller yuklenemedi. Sayfayi yenileyip tekrar deneyin.";
+    default:
+      return fallbackMessage || "Bir hata olustu.";
+  }
+}
+
+function isSpeechSupported() {
+  return "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
+}
+
+function updateSpeechButton(isSpeaking) {
+  const btn = document.getElementById("ai-voice-btn");
+  if (!btn) return;
+  const icon = btn.querySelector(".ai-voice-icon");
+  const label = btn.querySelector(".ai-voice-label");
+  btn.dataset.state = isSpeaking ? "speaking" : "idle";
+  btn.setAttribute("aria-pressed", isSpeaking ? "true" : "false");
+  if (icon) icon.textContent = isSpeaking ? "⏹" : "🔊";
+  if (label) label.textContent = isSpeaking ? "Durdur" : "Sesli Ozet";
+}
+
+function syncSpeechButtonState() {
+  const btn = document.getElementById("ai-voice-btn");
+  if (!btn) return;
+  const hasText = Boolean(speechState.lastText);
+  const supported = isSpeechSupported();
+  const shouldDisable = !supported || !hasText;
+  btn.disabled = shouldDisable;
+  btn.classList.toggle("ai-disabled", shouldDisable);
+  updateSpeechButton(speechState.isSpeaking && !shouldDisable);
+}
+
+function setSpeechSummary(text) {
+  speechState.lastText = (text || "").trim();
+  speechState.isSpeaking = false;
+  updateSpeechButton(false);
+  syncSpeechButtonState();
+}
+
+function stopSpeech() {
+  if (!isSpeechSupported()) return;
+  window.speechSynthesis.cancel();
+  speechState.isSpeaking = false;
+  updateSpeechButton(false);
+}
+
+function pickTurkishVoice() {
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices || voices.length === 0) return null;
+  return voices.find((voice) => (voice.lang || "").toLowerCase().startsWith("tr")) || null;
+}
+
+function startSpeech(text) {
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "tr-TR";
+  utterance.rate = 1;
+  utterance.pitch = 1;
+
+  const preferredVoice = pickTurkishVoice();
+  if (preferredVoice) {
+    utterance.voice = preferredVoice;
+  } else {
+    window.speechSynthesis.addEventListener(
+      "voiceschanged",
+      () => {
+        const voice = pickTurkishVoice();
+        if (voice) utterance.voice = voice;
+      },
+      { once: true }
+    );
+    window.speechSynthesis.getVoices();
+  }
+
+  utterance.onend = () => {
+    speechState.isSpeaking = false;
+    updateSpeechButton(false);
+  };
+  utterance.onerror = () => {
+    speechState.isSpeaking = false;
+    updateSpeechButton(false);
+    showInlineError("ai-voice-btn", "Sesli okuma basarisiz oldu.");
+  };
+
+  window.speechSynthesis.cancel();
+  window.speechSynthesis.speak(utterance);
+}
+
+function toggleSpeechSummary() {
+  if (!isSpeechSupported()) {
+    showInlineError("ai-voice-btn", "Tarayiciniz sesli okuma desteklemiyor.");
+    return;
+  }
+
+  if (speechState.isSpeaking) {
+    stopSpeech();
+    return;
+  }
+
+  if (!speechState.lastText) {
+    showInlineError("ai-voice-btn", "Sesli ozet icin once analiz yapin.");
+    return;
+  }
+
+  speechState.isSpeaking = true;
+  updateSpeechButton(true);
+  startSpeech(speechState.lastText);
+}
+
+function resetFraudShieldState() {
+  fraudShieldState = { checked: false, inFlight: false, attempts: 0 };
+  removeFraudToast();
+}
+
+function scheduleFraudShieldCheck() {
+  if (fraudShieldState.checked || fraudShieldState.inFlight || fraudShieldState.attempts >= 3) return;
+  fraudShieldState.inFlight = true;
+  setTimeout(runFraudShieldCheck, 1500);
+}
+
+async function runFraudShieldCheck() {
+  fraudShieldState.attempts += 1;
+  const data = ensureDataScraped();
+  const reviews = data?.reviews || [];
+
+  if (reviews.length < 5) {
+    fraudShieldState.inFlight = false;
+    if (fraudShieldState.attempts < 3) {
+      setTimeout(scheduleFraudShieldCheck, 3000);
+    }
+    return;
+  }
 
   try {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-      ...options,
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      }
-    });
-
-    let payload = {};
-    try {
-      payload = await response.json();
-    } catch (_) {
-      payload = {};
+    const result = await sendAiRequest("fraud_guard", { reviews });
+    const score = parseFraudScore(result?.fraud_score);
+    if (score >= FRAUD_SCORE_THRESHOLD) {
+      showFraudToast({
+        score,
+        summary: result?.summary || "Supheli yorum paterni tespit edildi.",
+        reasons: Array.isArray(result?.reasons) ? result.reasons : []
+      });
     }
-
-    if (!response.ok) {
-      throw new Error(payload.detail || `API error: ${response.status}`);
-    }
-
-    return payload;
+  } catch (error) {
+    console.warn("Fraud guard failed:", error);
   } finally {
-    clearTimeout(timeoutId);
+    fraudShieldState.inFlight = false;
+    fraudShieldState.checked = true;
   }
+}
+
+function parseFraudScore(value) {
+  if (typeof value === "number") return Math.round(value);
+  if (typeof value === "string") {
+    const match = value.match(/(\d+)/);
+    if (match) return Math.round(Number(match[1]));
+  }
+  return 0;
+}
+
+function removeFraudToast() {
+  const host = document.getElementById("ai-fraud-toast-host");
+  if (host) host.remove();
+}
+
+function showFraudToast({ score, summary, reasons }) {
+  if (document.getElementById("ai-fraud-toast-host")) return;
+
+  const host = document.createElement("div");
+  host.id = "ai-fraud-toast-host";
+  host.style.position = "fixed";
+  host.style.right = "24px";
+  host.style.bottom = "24px";
+  host.style.zIndex = "999999";
+  host.style.pointerEvents = "none";
+
+  const shadow = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = `
+    .toast {
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background: rgba(15, 17, 23, 0.85);
+      color: #f8fafc;
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      border-radius: 14px;
+      padding: 14px 16px;
+      min-width: 280px;
+      max-width: 360px;
+      backdrop-filter: blur(18px) saturate(160%);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+      pointer-events: auto;
+      display: grid;
+      gap: 8px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .title {
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: #fca5a5;
+    }
+    .score {
+      background: rgba(248, 113, 113, 0.18);
+      color: #fecaca;
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .summary {
+      font-size: 13px;
+      line-height: 1.5;
+      color: #e2e8f0;
+    }
+    .reasons {
+      margin: 0;
+      padding-left: 16px;
+      font-size: 12px;
+      color: #cbd5f5;
+      line-height: 1.4;
+    }
+    .close {
+      border: none;
+      background: rgba(255,255,255,0.08);
+      color: #f8fafc;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .close:hover { background: rgba(255,255,255,0.18); }
+  `;
+
+  const container = document.createElement("div");
+  container.className = "toast";
+
+  const row = document.createElement("div");
+  row.className = "row";
+
+  const title = document.createElement("div");
+  title.className = "title";
+  title.textContent = "Guvenlik Kalkani";
+
+  const scoreBadge = document.createElement("div");
+  scoreBadge.className = "score";
+  scoreBadge.textContent = `%${Math.min(100, Math.max(0, score))}`;
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "close";
+  closeBtn.type = "button";
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => host.remove());
+
+  row.appendChild(title);
+  row.appendChild(scoreBadge);
+  row.appendChild(closeBtn);
+
+  const summaryEl = document.createElement("div");
+  summaryEl.className = "summary";
+  summaryEl.textContent = summary;
+
+  container.appendChild(row);
+  container.appendChild(summaryEl);
+
+  if (reasons.length > 0) {
+    const list = document.createElement("ul");
+    list.className = "reasons";
+    reasons.slice(0, 3).forEach((reason) => {
+      const li = document.createElement("li");
+      li.textContent = reason;
+      list.appendChild(li);
+    });
+    container.appendChild(list);
+  }
+
+  shadow.appendChild(style);
+  shadow.appendChild(container);
+  document.documentElement.appendChild(host);
+
+  setTimeout(() => {
+    if (host.isConnected) host.remove();
+  }, 12000);
+}
+
+function normalizeImageUrl(url) {
+  if (!url || typeof url !== "string") return "";
+  try {
+    return new URL(url, location.href).href;
+  } catch (_) {
+    return "";
+  }
+}
+
+function pickBestFromSrcset(srcset) {
+  if (!srcset) return "";
+  const parts = srcset.split(",").map((item) => item.trim());
+  if (parts.length === 0) return "";
+  const last = parts[parts.length - 1];
+  return last.split(" ")[0] || "";
+}
+
+function getImageUrlFromElement(img) {
+  if (!img) return "";
+  const srcset = img.getAttribute("srcset");
+  const srcsetUrl = pickBestFromSrcset(srcset);
+  const rawUrl =
+    srcsetUrl ||
+    img.getAttribute("src") ||
+    img.getAttribute("data-src") ||
+    img.getAttribute("data-original") ||
+    img.getAttribute("data-lazy");
+  return normalizeImageUrl(rawUrl);
+}
+
+function getOfficialProductImageUrl() {
+  const metaImg = document.querySelector("meta[property='og:image'], meta[name='twitter:image']");
+  if (metaImg && metaImg.content) {
+    const url = normalizeImageUrl(metaImg.content);
+    if (url) return url;
+  }
+
+  const selectorList = [
+    "img[data-testid='product-image']",
+    ".product-detail img",
+    ".gallery img",
+    ".product-gallery img",
+    ".p-carousel img"
+  ];
+
+  for (const selector of selectorList) {
+    const img = document.querySelector(selector);
+    const url = getImageUrlFromElement(img);
+    if (url) return url;
+  }
+
+  const candidates = Array.from(document.querySelectorAll("img"));
+  for (const img of candidates) {
+    if (img.closest("[class*='review'], [id*='review'], [class*='comment']")) continue;
+    if ((img.naturalWidth || 0) < 200) continue;
+    const url = getImageUrlFromElement(img);
+    if (url) return url;
+  }
+
+  return "";
+}
+
+function getUserReviewImageUrls(limit = VISION_MAX_USER_IMAGES) {
+  const urlSet = new Set();
+  const reviewSelectors = [
+    "[data-testid*='review']",
+    ".review",
+    ".comment",
+    ".r-cm-cnt",
+    ".pr-rvw",
+    "#reviews"
+  ];
+
+  reviewSelectors.forEach((selector) => {
+    document.querySelectorAll(selector).forEach((container) => {
+      container.querySelectorAll("img").forEach((img) => {
+        const url = getImageUrlFromElement(img);
+        if (url) urlSet.add(url);
+      });
+    });
+  });
+
+  if (urlSet.size < limit) {
+    document.querySelectorAll("img").forEach((img) => {
+      if (urlSet.size >= limit) return;
+      if (!img.closest("[class*='review'], [id*='review'], [class*='comment']")) return;
+      const url = getImageUrlFromElement(img);
+      if (url) urlSet.add(url);
+    });
+  }
+
+  return Array.from(urlSet).slice(0, limit);
+}
+
+async function requestVisionMismatchAnalysis() {
+  const officialImageUrl = getOfficialProductImageUrl();
+  const userImageUrls = getUserReviewImageUrls();
+
+  if (!officialImageUrl) {
+    throw new Error("No official product image found");
+  }
+
+  if (userImageUrls.length === 0) {
+    throw new Error("No user review images found");
+  }
+
+  return sendAiRequest("vision_compare", {
+    officialImageUrl,
+    userImageUrls
+  });
 }
 
 // ---- PRICE PARSER ----
@@ -104,10 +543,15 @@ function handleUrlChange() {
   const buyBtn = document.getElementById("ai-buy-btn");
   if (buyBtn) buyBtn.dataset.recommendation = "";
 
+  stopSpeech();
+  setSpeechSummary("");
+  resetFraudShieldState();
+
   // Auto delay to allow DOM render
   setTimeout(() => {
     if (isProductPage()) {
       ensureDataScraped();
+      scheduleFraudShieldCheck();
     }
   }, 2000);
 }
@@ -385,6 +829,13 @@ function injectUI() {
             <div class="ai-buy-text" id="ai-buy-text">-</div>
           </div>
 
+          <div class="ai-voice-row">
+            <button class="ai-voice-btn" id="ai-voice-btn" type="button" aria-label="Sesli ozet" aria-pressed="false">
+              <span class="ai-voice-icon">🔊</span>
+              <span class="ai-voice-label">Sesli Ozet</span>
+            </button>
+          </div>
+
         </div>
       </div>
 
@@ -452,6 +903,7 @@ function injectUI() {
     </div>
   `;
   document.body.appendChild(panel);
+  syncSpeechButtonState();
 
   // ---- EVENT LISTENERS ----
   triggerBtn.addEventListener("click", () => {
@@ -465,7 +917,10 @@ function injectUI() {
       }
     }
   });
-  panel.querySelector(".ai-close-btn").addEventListener("click", () => panel.classList.remove("ai-visible"));
+  panel.querySelector(".ai-close-btn").addEventListener("click", () => {
+    stopSpeech();
+    panel.classList.remove("ai-visible");
+  });
 
   // Tab switching
   panel.querySelectorAll(".ai-tab-btn").forEach(btn => {
@@ -480,6 +935,7 @@ function injectUI() {
   // Feature buttons
   document.getElementById("ai-analyze-btn").addEventListener("click", performAnalysis);
   document.getElementById("ai-buy-btn").addEventListener("click", showBuyRecommendation);
+  document.getElementById("ai-voice-btn").addEventListener("click", toggleSpeechSummary);
   document.getElementById("ai-size-btn").addEventListener("click", performSizeAnalysis);
   document.getElementById("ai-seller-btn").addEventListener("click", performSellerAnalysis);
 
@@ -607,10 +1063,7 @@ async function performAnalysis() {
   }
 
   try {
-    const result = await fetchJson("/analyze", {
-      method: "POST",
-      body: JSON.stringify(data)
-    });
+    const result = await sendAiRequest("analyze", data);
     console.log("Analysis Result:", result);
 
     // Score
@@ -654,7 +1107,9 @@ async function performAnalysis() {
     }
 
     // Buy recommendation (stored for button click)
-    document.getElementById("ai-buy-btn").dataset.recommendation = result.buy_recommendation || "";
+    const recommendationText = result.buy_recommendation || result.decision_summary || "";
+    document.getElementById("ai-buy-btn").dataset.recommendation = recommendationText;
+    setSpeechSummary(recommendationText);
 
     // Show results
     document.getElementById("ai-general-loader").classList.add("ai-hidden");
@@ -665,7 +1120,7 @@ async function performAnalysis() {
 
   } catch (error) {
     console.error("Analysis Failed:", error);
-    showInlineError("ai-general-loader", "Analiz başarısız oldu. Python sunucusunun çalıştığından emin olun.");
+    showInlineError("ai-general-loader", formatAiError(error, "Analiz başarısız oldu. API baglantisini kontrol edin."));
     document.getElementById("ai-general-loader").classList.add("ai-hidden");
     btn.classList.remove("ai-disabled");
     btn.disabled = false;
@@ -707,14 +1162,11 @@ async function performSizeAnalysis() {
       height, weight, gender,
       reviews: globalProductData ? globalProductData.reviews : []
     };
-    const result = await fetchJson("/size-recommendation", {
-      method: "POST",
-      body: JSON.stringify(payload)
-    });
+    const result = await sendAiRequest("size", payload);
     resultDiv.innerText = result.recommendation || "Beden önerilemiyor.";
     resultDiv.classList.remove("ai-hidden");
   } catch (error) {
-    resultDiv.innerText = "Beden analizi başarısız oldu. Sunucu bağlantısını kontrol edin.";
+    resultDiv.innerText = formatAiError(error, "Beden analizi basarisiz oldu. API baglantisini kontrol edin.");
     resultDiv.classList.remove("ai-hidden");
   } finally {
     loader.classList.add("ai-hidden");
@@ -743,10 +1195,7 @@ async function performSellerAnalysis() {
   }
 
   try {
-    const result = await fetchJson("/sellers", {
-      method: "POST",
-      body: JSON.stringify(data.sellers)
-    });
+    const result = await sendAiRequest("sellers", data.sellers);
 
     // Summary
     const summaryHtml = `
@@ -776,7 +1225,7 @@ async function performSellerAnalysis() {
 
     document.getElementById("ai-seller-results").classList.remove("ai-hidden");
   } catch (e) {
-    document.getElementById("ai-seller-summary").innerText = "Satıcı analizi başarısız. Sunucu bağlantısını kontrol edin.";
+    document.getElementById("ai-seller-summary").innerText = formatAiError(e, "Satici analizi basarisiz. API baglantisini kontrol edin.");
     document.getElementById("ai-seller-results").classList.remove("ai-hidden");
   } finally {
     document.getElementById("ai-seller-loader").classList.add("ai-hidden");
@@ -807,12 +1256,9 @@ async function handleChatSend() {
   const typingIndicator = appendChatMessage("ai-bot-msg", "Düşünüyor...");
 
   try {
-    const result = await fetchJson("/chat", {
-      method: "POST",
-      body: JSON.stringify({
-        messages: chatHistory,
-        product_context: data
-      })
+    const result = await sendAiRequest("chat", {
+      messages: chatHistory,
+      product_context: data
     });
     typingIndicator.remove();
 
@@ -821,7 +1267,7 @@ async function handleChatSend() {
     chatHistory.push({ role: "assistant", content: replyText });
   } catch (error) {
     typingIndicator.remove();
-    errorEl.innerText = "⚠️ Bağlantı hatası: Sunucuya ulaşılamıyor.";
+    errorEl.innerText = `⚠️ ${formatAiError(error, "Baglanti hatasi: API'ye ulasilamiyor.")}`;
     errorEl.classList.remove("ai-hidden");
   } finally {
     sendBtn.disabled = false;
@@ -869,9 +1315,19 @@ function clearChatHistory() {
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", () => {
     injectUI();
-    if (isProductPage()) setTimeout(ensureDataScraped, 1000);
+    if (isProductPage()) {
+      setTimeout(() => {
+        ensureDataScraped();
+        scheduleFraudShieldCheck();
+      }, 1000);
+    }
   });
 } else {
   injectUI();
-  if (isProductPage()) setTimeout(ensureDataScraped, 1000);
+  if (isProductPage()) {
+    setTimeout(() => {
+      ensureDataScraped();
+      scheduleFraudShieldCheck();
+    }, 1000);
+  }
 }

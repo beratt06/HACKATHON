@@ -519,6 +519,52 @@
   box-shadow: 0 6px 20px rgba(59, 130, 246, 0.4);
 }
 
+.ai-voice-row {
+  display: flex;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.ai-voice-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--ai-border);
+  background: rgba(20, 22, 30, 0.55);
+  color: var(--ai-text);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  backdrop-filter: var(--ai-glass-blur);
+  -webkit-backdrop-filter: var(--ai-glass-blur);
+  transition: all 0.25s ease;
+}
+
+.ai-voice-btn:hover {
+  border-color: var(--ai-border-active);
+  background: rgba(30, 32, 44, 0.65);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
+}
+
+.ai-voice-btn[data-state="speaking"] {
+  border-color: rgba(96, 165, 250, 0.45);
+  color: var(--ai-blue);
+  background: rgba(96, 165, 250, 0.15);
+}
+
+.ai-voice-icon {
+  font-size: 16px;
+}
+
+.ai-voice-label {
+  font-size: 12px;
+}
+
 /* ---- Inputs ---- */
 .ai-input {
   flex: 1;

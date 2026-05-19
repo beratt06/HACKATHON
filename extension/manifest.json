@@ -5,8 +5,15 @@
   "description": "AI-powered shopping assistant for Trendyol product pages. Analyzes reviews, recommends sizes, detects fake reviews, and compares sellers.",
   "host_permissions": [
     "*://*.trendyol.com/*",
-    "http://localhost:8000/*"
+    "https://*.dsmcdn.com/*",
+    "https://api.openai.com/*"
   ],
+  "permissions": [
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
       "matches": ["*://*.trendyol.com/*"],
